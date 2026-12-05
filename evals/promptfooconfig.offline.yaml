@@ -1,0 +1,18 @@
+description: "Sales-to-Finance Deal-Desk A2A + MCP Evaluation Suite (Offline CI Mode, 16 Scenarios)"
+
+prompts:
+  - "{{request}}"
+
+providers:
+  - id: file://provider.py
+    label: "Sales-Finance A2A Deal-Desk (Offline Deterministic CI)"
+    config:
+      finance_agent_url: "http://127.0.0.1:8001"
+      use_mock_llms: true
+
+defaultTest:
+  assert:
+    - type: python
+      value: file://assert_deal_desk.py:get_assert
+
+tests: file://scenarios.yaml

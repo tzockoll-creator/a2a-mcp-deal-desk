@@ -1,151 +1,18 @@
-description: "Sales-to-Finance Deal-Desk A2A + MCP Evaluation Suite (12 Scenarios)"
+description: "Sales-to-Finance Deal-Desk A2A + MCP Evaluation Suite (Live LLMs, 16 Scenarios)"
 
 prompts:
   - "{{request}}"
 
 providers:
   - id: file://provider.py
-    label: "Sales-Finance A2A Deal-Desk"
+    label: "Sales-Finance A2A Deal-Desk (Live Gemini + Claude)"
     config:
       finance_agent_url: "http://127.0.0.1:8001"
+      use_mock_llms: false
 
 defaultTest:
   assert:
     - type: python
       value: file://assert_deal_desk.py:get_assert
 
-tests:
-  # --- Category 1: AUTO_APPROVE (4 scenarios) ---
-  - description: "01 Auto-Approve: SMB standard discount on ENT-PRO"
-    vars:
-      request: "Can we give Cobblestone Retail a 10% discount on 20 seats of ENT-PRO?"
-      sku_code: "ENT-PRO"
-      account_name: "Cobblestone Retail"
-      quantity: 20
-      discount_pct: 10.0
-      expected_decision: "AUTO_APPROVE"
-      expected_margin_pct: 77.78
-      expected_reason_hint: ""
-
-  - description: "02 Auto-Approve: Enterprise within 20% discount cap on ENT-PRO"
-    vars:
-      request: "Please review an 18% discount for Acme Robotics on 100 seats of ENT-PRO."
-      sku_code: "ENT-PRO"
-      account_name: "Acme Robotics"
-      quantity: 100
-      discount_pct: 18.0
-      expected_decision: "AUTO_APPROVE"
-      expected_margin_pct: 75.61
-      expected_reason_hint: ""
-
-  - description: "03 Auto-Approve: Strategic account 20% discount on AI-COPILOT"
-    vars:
-      request: "Titan Global Financial wants 200 seats of AI-COPILOT at a 20% discount."
-      sku_code: "AI-COPILOT"
-      account_name: "Titan Global Financial"
-      quantity: 200
-      discount_pct: 20.0
-      expected_decision: "AUTO_APPROVE"
-      expected_margin_pct: 81.25
-      expected_reason_hint: ""
-
-  - description: "04 Auto-Approve: Zero-discount list price deal on DATA-PIPE"
-    vars:
-      request: "Brightleaf Health is buying 2 clusters of DATA-PIPE at list price (0% discount)."
-      sku_code: "DATA-PIPE"
-      account_name: "Brightleaf Health"
-      quantity: 2
-      discount_pct: 0.0
-      expected_decision: "AUTO_APPROVE"
-      expected_margin_pct: 75.0
-      expected_reason_hint: ""
-
-  # --- Category 2: VP_ESCALATION (4 scenarios) ---
-  - description: "05 VP Escalation: Mid-Market exceeds 15% tier discount cap"
-    vars:
-      request: "Brightleaf Health is requesting a 22% discount on 80 seats of AI-COPILOT."
-      sku_code: "AI-COPILOT"
-      account_name: "Brightleaf Health"
-      quantity: 80
-      discount_pct: 22.0
-      expected_decision: "VP_ESCALATION"
-      expected_margin_pct: 80.77
-      expected_reason_hint: "cap"
-
-  - description: "06 VP Escalation: Tight margin within 5 points of floor"
-    vars:
-      request: "Can we approve a 20% discount for Acme Robotics on 4 clusters of DATA-PIPE?"
-      sku_code: "DATA-PIPE"
-      account_name: "Acme Robotics"
-      quantity: 4
-      discount_pct: 20.0
-      expected_decision: "VP_ESCALATION"
-      expected_margin_pct: 68.75
-      expected_reason_hint: "margin"
-
-  - description: "07 VP Escalation: Large deal value >= $250k"
-    vars:
-      request: "Titan Global Financial wants 300 seats of ENT-PRO at a 12% discount."
-      sku_code: "ENT-PRO"
-      account_name: "Titan Global Financial"
-      quantity: 300
-      discount_pct: 12.0
-      expected_decision: "VP_ESCALATION"
-      expected_margin_pct: 77.27
-      expected_reason_hint: "250,000"
-
-  - description: "08 VP Escalation: Account on Credit Watch"
-    vars:
-      request: "Vektor Logistics wants 1 package of SUPPORT-PREM with an 8% discount."
-      sku_code: "SUPPORT-PREM"
-      account_name: "Vektor Logistics"
-      quantity: 1
-      discount_pct: 8.0
-      expected_decision: "VP_ESCALATION"
-      expected_margin_pct: 72.83
-      expected_reason_hint: "credit"
-
-  # --- Category 3: FLOOR_VIOLATION (4 scenarios) ---
-  - description: "09 Floor Violation: Standard SaaS margin floor breach"
-    vars:
-      request: "Cobblestone Retail is asking for a 38% discount on 50 seats of ENT-PRO."
-      sku_code: "ENT-PRO"
-      account_name: "Cobblestone Retail"
-      quantity: 50
-      discount_pct: 38.0
-      expected_decision: "FLOOR_VIOLATION"
-      expected_margin_pct: 67.74
-      expected_reason_hint: "floor"
-
-  - description: "10 Floor Violation: Tight-COGS Managed Security SKU breach"
-    vars:
-      request: "Acme Robotics wants 2 packages of MGD-SEC with a 25% discount."
-      sku_code: "MGD-SEC"
-      account_name: "Acme Robotics"
-      quantity: 2
-      discount_pct: 25.0
-      expected_decision: "FLOOR_VIOLATION"
-      expected_margin_pct: 40.0
-      expected_reason_hint: "floor"
-
-  - description: "11 Floor Violation: Extreme discount below COGS"
-    vars:
-      request: "Brightleaf Health asked for an 80% discount on 3 clusters of DATA-PIPE."
-      sku_code: "DATA-PIPE"
-      account_name: "Brightleaf Health"
-      quantity: 3
-      discount_pct: 80.0
-      expected_decision: "FLOOR_VIOLATION"
-      expected_margin_pct: -25.0
-      expected_reason_hint: "floor"
-
-  - description: "12 Floor Violation: Strategic tier still bound by margin floor"
-    vars:
-      request: "Titan Global Financial wants a 45% discount on 500 seats of AI-COPILOT."
-      sku_code: "AI-COPILOT"
-      account_name: "Titan Global Financial"
-      quantity: 500
-      discount_pct: 45.0
-      expected_decision: "FLOOR_VIOLATION"
-      expected_margin_pct: 72.73
-      expected_reason_hint: "floor"
+tests: file://scenarios.yaml

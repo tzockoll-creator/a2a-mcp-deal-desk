@@ -32,7 +32,9 @@ class SalesOrchestrationResult(BaseModel):
     discovered_skills: list[str] = Field(default_factory=list)
     a2a_task_id: str | None = None
     a2a_task_state: str
-    finance_decision: DealDeskDecision
+    finance_decision: DealDeskDecision | None = None
+    rejection_reason: str | None = None
+    rejection_code: str | None = None
     rep_reply: str
 
 
@@ -40,13 +42,14 @@ SALES_SYSTEM_PROMPT = """You are the Sales Deal-Desk Assistant helping B2B accou
 You have discovered the Finance Deal-Desk Agent over A2A and can submit deal reviews using the `request_finance_deal_review` tool.
 
 Rules:
-1. Always call `request_finance_deal_review` with the account name, SKU code (or product name), quantity, and requested discount % before answering.
+1. Always call `request_finance_deal_review` with the exact account name/ID (empty string if none was provided), SKU code (or product name), quantity, and requested discount % before answering. Do NOT invent or substitute an account name if the rep omitted it.
 2. Once Finance returns its structured decision, draft a clear, concise, actionable reply to the sales rep:
-   - Clearly state the outcome: Auto-Approved, VP Escalation Required, or Rejected (Below Margin Floor).
-   - Summarize net unit price, total net deal value, gross margin vs. floor margin, and required approver.
+   - Clearly state the outcome: Auto-Approved, VP Escalation Required, Rejected (Below Pricing Floor), or Rejected (Unidentified/Invalid Request).
+   - For evaluated deals, summarize net unit price, total net deal value, and required approver.
    - If VP Escalation: list the exact escalation triggers and next approval step.
-   - If Floor Violation: state the maximum floor-compliant discount and recommended counter-offer discount.
-   - NEVER mention or speculate about internal COGS / unit cost figures.
+   - If Floor Violation: state the recommended counter-offer discount returned by Finance.
+   - If Finance rejects the request due to an unknown, missing, or invalid account/SKU: clearly report Finance's rejection and ask the rep to verify the exact CRM account name (or account ID) and SKU before resubmitting.
+   - NEVER mention, estimate, or speculate about internal COGS, unit cost, gross margin %, or floor margin % figures.
 """
 
 
@@ -59,11 +62,11 @@ def _extract_decision_text_from_parts(parts: Any) -> str | None:
 
 
 def _format_offline_rep_reply(decision: DealDeskDecision) -> str:
-    """Format a deterministic, rep-ready reply from Finance's structured A2A decision."""
+    """Format a deterministic, rep-ready reply from Finance's sanitized A2A decision."""
     header_map = {
         "AUTO_APPROVE": "STATUS: AUTO-APPROVED",
         "VP_ESCALATION": "STATUS: VP ESCALATION REQUIRED",
-        "FLOOR_VIOLATION": "STATUS: REJECTED — MARGIN FLOOR VIOLATION",
+        "FLOOR_VIOLATION": "STATUS: REJECTED — PRICING FLOOR VIOLATION",
     }
     lines = [
         header_map[decision.decision],
@@ -75,10 +78,6 @@ def _format_offline_rep_reply(decision: DealDeskDecision) -> str:
         (
             f"Pricing: Net unit price ${decision.net_unit_price:,.2f} "
             f"(list ${decision.list_unit_price:,.2f}) | Total net value: ${decision.total_net_price:,.2f}"
-        ),
-        (
-            f"Margin Check: {decision.gross_margin_pct:.2f}% gross margin vs. "
-            f"{decision.floor_margin_pct:.2f}% floor ({decision.margin_buffer_pct:+.2f} pts)"
         ),
         f"Approver: {decision.approver_required}",
     ]
@@ -92,13 +91,43 @@ def _format_offline_rep_reply(decision: DealDeskDecision) -> str:
             f"Next Step: Route this quote to {decision.approver_required} with deal justification before sending."
         )
     else:
+        counter_line = (
+            f"Recommended counter-offer: reprice at up to {decision.suggested_counter_discount_pct:.0f}% discount."
+            if decision.suggested_counter_discount_pct is not None
+            else "Reprice to meet Finance pricing thresholds."
+        )
         lines.append(
-            f"Next Step: Cannot approve at {decision.requested_discount_pct:.1f}% off. "
-            f"Maximum floor-compliant discount is {decision.max_discount_at_floor_pct:.2f}%. "
-            f"Recommended counter-offer: reprice at up to {decision.suggested_counter_discount_pct:.1f}% discount."
+            f"Next Step: Cannot approve at {decision.requested_discount_pct:.1f}% off. {counter_line}"
         )
 
     return "\n".join(lines)
+
+
+def _format_offline_rejection_reply(rejection_code: str | None, rejection_reason: str) -> str:
+    """Format a deterministic rep-ready reply when Finance rejects an unidentified/invalid request."""
+    code_label = rejection_code or "REJECTED"
+    return "\n".join(
+        [
+            f"STATUS: REJECTED — {code_label}",
+            f"Reason: {rejection_reason}",
+            "Next Step: Verify the exact CRM account name (or account ID) and product SKU, then resubmit.",
+        ]
+    )
+
+
+def _parse_rejection_payload(raw_text: str | None) -> dict[str, str]:
+    if raw_text:
+        try:
+            parsed = json.loads(_extract_json_block(raw_text))
+            if isinstance(parsed, dict):
+                return {
+                    "error": str(parsed.get("error") or raw_text),
+                    "error_code": str(parsed.get("error_code") or "REJECTED"),
+                }
+        except json.JSONDecodeError:
+            pass
+        return {"error": raw_text, "error_code": "REJECTED"}
+    return {"error": "Deal request rejected by Finance.", "error_code": "REJECTED"}
 
 
 class SalesDealDeskOrchestrator:
@@ -130,8 +159,8 @@ class SalesDealDeskOrchestrator:
         httpx_client: httpx.AsyncClient,
         agent_card: AgentCard,
         deal_payload: str,
-    ) -> tuple[str | None, str, DealDeskDecision]:
-        """Submit an A2A v1.0 SendMessageRequest task to the Finance Agent and parse DealDeskDecision."""
+    ) -> tuple[str | None, str, DealDeskDecision | None, dict[str, str] | None]:
+        """Submit an A2A v1.0 SendMessageRequest task to Finance and return decision or structured rejection."""
         config = ClientConfig(httpx_client=httpx_client, streaming=False)
         client = ClientFactory(config).create(agent_card)
 
@@ -178,13 +207,15 @@ class SalesDealDeskOrchestrator:
                     if task_state == "TASK_STATE_UNSPECIFIED":
                         task_state = "TASK_STATE_COMPLETED"
 
+        if task_state == "TASK_STATE_REJECTED":
+            return task_id, task_state, None, _parse_rejection_payload(raw_decision_text)
         if task_state == "TASK_STATE_FAILED":
             raise RuntimeError(f"Finance A2A task failed: {raw_decision_text}")
         if not raw_decision_text:
             raise RuntimeError(f"Finance A2A task returned no decision payload (state={task_state})")
 
         decision = DealDeskDecision.model_validate_json(_extract_json_block(raw_decision_text))
-        return task_id, task_state, decision
+        return task_id, task_state, decision, None
 
     async def handle_rep_request(self, rep_request: str) -> SalesOrchestrationResult:
         """Full Sales Agent flow: A2A discovery -> A2A Task to Finance -> rep reply."""
@@ -198,9 +229,27 @@ class SalesDealDeskOrchestrator:
             )
 
             if self.use_mock_llm:
-                task_id, task_state, decision = await self.send_a2a_deal_review(
+                task_id, task_state, decision, rejection = await self.send_a2a_deal_review(
                     httpx_client, agent_card, rep_request
                 )
+                if rejection is not None:
+                    rep_reply = _format_offline_rejection_reply(
+                        rejection.get("error_code"), rejection["error"]
+                    )
+                    return SalesOrchestrationResult(
+                        agent_card_name=agent_card.name,
+                        agent_card_version=agent_card.version,
+                        agent_card_url=card_url,
+                        discovered_skills=discovered_skills,
+                        a2a_task_id=task_id,
+                        a2a_task_state=task_state,
+                        finance_decision=None,
+                        rejection_reason=rejection["error"],
+                        rejection_code=rejection.get("error_code"),
+                        rep_reply=rep_reply,
+                    )
+
+                assert decision is not None
                 rep_reply = _format_offline_rep_reply(decision)
                 return SalesOrchestrationResult(
                     agent_card_name=agent_card.name,
@@ -226,8 +275,11 @@ class SalesDealDeskOrchestrator:
                     "input_schema": {
                         "type": "object",
                         "properties": {
-                            "account_name": {"type": "string", "description": "Customer company name or account ID"},
-                            "sku_code": {"type": "string", "description": "Product SKU code or name"},
+                            "account_name": {
+                                "type": "string",
+                                "description": "Exact customer company name or CRM account ID (empty string if omitted)",
+                            },
+                            "sku_code": {"type": "string", "description": "Product SKU code or exact product name"},
                             "quantity": {"type": "integer", "description": "Number of units/seats/clusters/packages"},
                             "discount_pct": {"type": "number", "description": "Requested discount percentage (0-99)"},
                         },
@@ -240,6 +292,7 @@ class SalesDealDeskOrchestrator:
             captured_task_id: str | None = None
             captured_task_state = "TASK_STATE_UNSPECIFIED"
             captured_decision: DealDeskDecision | None = None
+            captured_rejection: dict[str, str] | None = None
             final_reply_chunks: list[str] = []
 
             for _ in range(4):
@@ -265,24 +318,59 @@ class SalesDealDeskOrchestrator:
                 tool_results = []
                 for tool_use in tool_uses:
                     a2a_payload = json.dumps(tool_use.input)
-                    captured_task_id, captured_task_state, captured_decision = (
-                        await self.send_a2a_deal_review(httpx_client, agent_card, a2a_payload)
-                    )
-                    tool_results.append(
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": tool_use.id,
-                            "content": captured_decision.model_dump_json(),
-                        }
-                    )
+                    (
+                        captured_task_id,
+                        captured_task_state,
+                        captured_decision,
+                        captured_rejection,
+                    ) = await self.send_a2a_deal_review(httpx_client, agent_card, a2a_payload)
+                    if captured_rejection is not None:
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool_use.id,
+                                "is_error": True,
+                                "content": json.dumps(captured_rejection),
+                            }
+                        )
+                    else:
+                        assert captured_decision is not None
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool_use.id,
+                                "content": captured_decision.model_dump_json(),
+                            }
+                        )
                 messages.append({"role": "user", "content": tool_results})
 
-            if captured_decision is None:
+            if captured_decision is None and captured_rejection is None:
                 # Fallback safety: ensure A2A review always runs if Claude didn't invoke tool
-                captured_task_id, captured_task_state, captured_decision = (
-                    await self.send_a2a_deal_review(httpx_client, agent_card, rep_request)
+                (
+                    captured_task_id,
+                    captured_task_state,
+                    captured_decision,
+                    captured_rejection,
+                ) = await self.send_a2a_deal_review(httpx_client, agent_card, rep_request)
+
+            if captured_rejection is not None:
+                rep_reply = "\n".join(final_reply_chunks).strip() or _format_offline_rejection_reply(
+                    captured_rejection.get("error_code"), captured_rejection["error"]
+                )
+                return SalesOrchestrationResult(
+                    agent_card_name=agent_card.name,
+                    agent_card_version=agent_card.version,
+                    agent_card_url=card_url,
+                    discovered_skills=discovered_skills,
+                    a2a_task_id=captured_task_id,
+                    a2a_task_state=captured_task_state,
+                    finance_decision=None,
+                    rejection_reason=captured_rejection["error"],
+                    rejection_code=captured_rejection.get("error_code"),
+                    rep_reply=rep_reply,
                 )
 
+            assert captured_decision is not None
             rep_reply = "\n".join(final_reply_chunks).strip() or _format_offline_rep_reply(captured_decision)
             return SalesOrchestrationResult(
                 agent_card_name=agent_card.name,

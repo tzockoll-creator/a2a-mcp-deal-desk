@@ -47,41 +47,51 @@ def _get_ro_connection() -> sqlite3.Connection:
     return conn
 
 
-def _find_sku(conn: sqlite3.Connection, sku_query: str) -> sqlite3.Row | None:
-    cleaned = sku_query.strip()
+def _find_sku(conn: sqlite3.Connection, sku_query: str | None) -> tuple[sqlite3.Row | None, dict[str, str] | None]:
+    cleaned = (sku_query or "").strip()
+    if not cleaned:
+        return None, {
+            "error": "SKU code or product name is required.",
+            "error_code": "MISSING_SKU",
+        }
     row = conn.execute(
-        "SELECT * FROM skus WHERE UPPER(sku_code) = UPPER(?)",
-        (cleaned,),
+        "SELECT * FROM skus WHERE UPPER(sku_code) = UPPER(?) OR LOWER(name) = LOWER(?)",
+        (cleaned, cleaned),
     ).fetchone()
-    if row is not None:
-        return row
-    return conn.execute(
-        "SELECT * FROM skus WHERE LOWER(name) LIKE LOWER(?)",
-        (f"%{cleaned}%",),
-    ).fetchone()
+    if row is None:
+        return None, {
+            "error": f"SKU '{cleaned}' not found. Provide an exact SKU code or product name.",
+            "error_code": "UNKNOWN_SKU",
+        }
+    return row, None
 
 
-def _find_account(conn: sqlite3.Connection, account_query: str) -> sqlite3.Row | None:
-    cleaned = account_query.strip()
+def _find_account(conn: sqlite3.Connection, account_query: str | None) -> tuple[sqlite3.Row | None, dict[str, str] | None]:
+    cleaned = (account_query or "").strip()
+    if not cleaned:
+        return None, {
+            "error": "Account name or account ID is required.",
+            "error_code": "MISSING_ACCOUNT",
+        }
     row = conn.execute(
         "SELECT * FROM accounts WHERE UPPER(account_id) = UPPER(?) OR LOWER(name) = LOWER(?)",
         (cleaned, cleaned),
     ).fetchone()
-    if row is not None:
-        return row
-    return conn.execute(
-        "SELECT * FROM accounts WHERE LOWER(name) LIKE LOWER(?)",
-        (f"%{cleaned}%",),
-    ).fetchone()
+    if row is None:
+        return None, {
+            "error": f"Account '{cleaned}' not found. Provide an exact CRM account name or account ID.",
+            "error_code": "UNKNOWN_ACCOUNT",
+        }
+    return row, None
 
 
 @mcp.tool()
 def list_skus() -> list[dict[str, Any]]:
-    """List available product SKUs with list price, unit, and floor margin (excludes COGS)."""
+    """List available product SKUs with list price and unit (excludes COGS and floor margins)."""
     conn = _get_ro_connection()
     try:
         rows = conn.execute(
-            "SELECT sku_code, name, category, unit, list_price, floor_margin_pct, min_qty "
+            "SELECT sku_code, name, category, unit, list_price, min_qty "
             "FROM skus ORDER BY sku_code"
         ).fetchall()
         return [dict(row) for row in rows]
@@ -94,9 +104,9 @@ def get_sku_pricing(sku_code: str) -> dict[str, Any]:
     """Fetch full internal pricing details for a SKU, including list price, COGS, and floor margin."""
     conn = _get_ro_connection()
     try:
-        row = _find_sku(conn, sku_code)
-        if row is None:
-            return {"error": f"SKU '{sku_code}' not found."}
+        row, err = _find_sku(conn, sku_code)
+        if err is not None or row is None:
+            return err or {"error": f"SKU '{sku_code}' not found.", "error_code": "UNKNOWN_SKU"}
         return dict(row)
     finally:
         conn.close()
@@ -104,12 +114,12 @@ def get_sku_pricing(sku_code: str) -> dict[str, Any]:
 
 @mcp.tool()
 def get_account_profile(account_query: str) -> dict[str, Any]:
-    """Look up an account by account_id or company name to inspect tier, ARR, terms, and credit status."""
+    """Look up an account by exact account_id or company name to inspect tier, ARR, terms, and credit status."""
     conn = _get_ro_connection()
     try:
-        row = _find_account(conn, account_query)
-        if row is None:
-            return {"error": f"Account '{account_query}' not found."}
+        row, err = _find_account(conn, account_query)
+        if err is not None or row is None:
+            return err or {"error": f"Account '{account_query}' not found.", "error_code": "UNKNOWN_ACCOUNT"}
         return dict(row)
     finally:
         conn.close()
@@ -120,23 +130,26 @@ def calculate_deal_margin(
     sku_code: str,
     quantity: int,
     discount_pct: float,
-    account_query: str | None = None,
+    account_query: str,
 ) -> dict[str, Any]:
-    """Compute exact deal net value, gross margin %, floor compliance, and Finance deal-desk policy verdict."""
+    """Compute exact deal net value, internal margin %, floor compliance, and Finance deal-desk policy verdict."""
     if quantity <= 0:
-        return {"error": "Quantity must be a positive integer."}
+        return {"error": "Quantity must be a positive integer.", "error_code": "INVALID_REQUEST"}
     if discount_pct < 0.0 or discount_pct >= 100.0:
-        return {"error": "Discount percentage must be between 0.0 and 99.99."}
+        return {
+            "error": "Discount percentage must be between 0.0 and 99.99.",
+            "error_code": "INVALID_REQUEST",
+        }
 
     conn = _get_ro_connection()
     try:
-        sku = _find_sku(conn, sku_code)
-        if sku is None:
-            return {"error": f"SKU '{sku_code}' not found."}
+        sku, sku_err = _find_sku(conn, sku_code)
+        if sku_err is not None or sku is None:
+            return sku_err or {"error": f"SKU '{sku_code}' not found.", "error_code": "UNKNOWN_SKU"}
 
-        account = _find_account(conn, account_query) if account_query else None
-        if account_query and account is None:
-            return {"error": f"Account '{account_query}' not found."}
+        account, acct_err = _find_account(conn, account_query)
+        if acct_err is not None or account is None:
+            return acct_err or {"error": f"Account '{account_query}' not found.", "error_code": "UNKNOWN_ACCOUNT"}
 
         list_price = float(sku["list_price"])
         cogs = float(sku["cogs"])
@@ -154,8 +167,8 @@ def calculate_deal_margin(
         floor_net_price = cogs / (1.0 - floor_margin_pct / 100.0)
         max_discount_at_floor_pct = round(max(0.0, (1.0 - floor_net_price / list_price) * 100.0), 2)
 
-        tier = str(account["tier"]) if account else "Mid-Market"
-        credit_status = str(account["credit_status"]) if account else "Good"
+        tier = str(account["tier"])
+        credit_status = str(account["credit_status"])
         tier_cap = TIER_AUTO_DISCOUNT_CAP_PCT.get(tier, 15.0)
 
         escalation_reasons: list[str] = []
@@ -164,18 +177,16 @@ def calculate_deal_margin(
         if gross_margin_pct < floor_margin_pct:
             policy_decision = "FLOOR_VIOLATION"
             approver_required = "Finance Deal Desk (Rejected - Reprice Required)"
-            escalation_reasons.append(
-                f"Gross margin ({gross_margin_pct:.2f}%) is below SKU floor margin ({floor_margin_pct:.2f}%)."
-            )
+            escalation_reasons.append("Requested discount puts deal below the approved SKU pricing floor.")
             if raw_net_unit_price <= cogs:
-                escalation_reasons.append("Requested net unit price is at or below internal unit cost.")
-            # Floor down to nearest 0.5% so counter-offer strictly preserves margin >= floor
-            suggested_counter_discount_pct = math.floor(max_discount_at_floor_pct * 2.0) / 2.0
+                escalation_reasons.append("Requested discount is severely below approved pricing thresholds.")
+            # Floor down to whole integer % so counter-offer strictly preserves margin >= floor
+            # without exposing fractional precision near the exact floor boundary
+            suggested_counter_discount_pct = float(math.floor(max_discount_at_floor_pct))
         else:
             if gross_margin_pct < floor_margin_pct + AUTO_APPROVE_MARGIN_BUFFER_PCT:
                 escalation_reasons.append(
-                    f"Tight margin buffer: gross margin ({gross_margin_pct:.2f}%) is within "
-                    f"{AUTO_APPROVE_MARGIN_BUFFER_PCT:.0f} percentage points of floor ({floor_margin_pct:.2f}%)."
+                    "Deal margin falls within the tight-buffer zone near the SKU pricing floor and requires VP review."
                 )
             if discount_pct > tier_cap:
                 escalation_reasons.append(
@@ -206,11 +217,11 @@ def calculate_deal_margin(
             "sku_code": str(sku["sku_code"]),
             "sku_name": str(sku["name"]),
             "unit": str(sku["unit"]),
-            "account_id": str(account["account_id"]) if account else None,
-            "account_name": str(account["name"]) if account else (account_query or "Unspecified Account"),
+            "account_id": str(account["account_id"]),
+            "account_name": str(account["name"]),
             "account_tier": tier,
             "credit_status": credit_status,
-            "payment_terms": str(account["payment_terms"]) if account else "Net 30",
+            "payment_terms": str(account["payment_terms"]),
             "quantity": quantity,
             "requested_discount_pct": round(float(discount_pct), 2),
             "list_unit_price": list_price,

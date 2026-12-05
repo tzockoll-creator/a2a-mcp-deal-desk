@@ -17,7 +17,8 @@ def build_finance_agent_card(base_url: str | None = None) -> AgentCard:
             "Evaluates B2B sales discount requests against internal Finance SKU pricing, "
             "confidential COGS, floor margins, and account credit profiles via a read-only "
             "MCP pricing server. Returns structured auto-approve, VP escalation, or floor "
-            "violation decisions without exposing raw COGS."
+            "violation decisions (with net pricing, approver, sanitized reasons, and rounded "
+            "counter-offers) without exposing raw COGS or internal margin percentages."
         ),
         version="1.0.0",
         supported_interfaces=[
@@ -39,9 +40,10 @@ def build_finance_agent_card(base_url: str | None = None) -> AgentCard:
                 id="deal_desk_margin_review",
                 name="Deal Desk Margin & Discount Review",
                 description=(
-                    "Computes net deal value, gross margin %, floor compliance, VP escalation "
-                    "triggers, and floor-compliant counter-offers for a requested SKU, quantity, "
-                    "discount %, and customer account."
+                    "Computes net deal pricing, policy approval status, VP escalation "
+                    "triggers, and rounded floor-compliant counter-offers for a requested SKU, "
+                    "quantity, discount %, and identified customer account without exposing "
+                    "COGS or internal margin percentages."
                 ),
                 tags=["finance", "deal-desk", "pricing", "margin", "discount-approval"],
                 examples=[
