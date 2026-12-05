@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated local database & eval outputs
+data/*.db
+data/*.sqlite*
+.promptfoo/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
